@@ -419,6 +419,7 @@ FodyWeavers.xsd
 /blobmnt
 /eval_dump
 /pretrained
+/custom
 /.gradio
 /tmp
 /tensorboard
