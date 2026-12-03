@@ -10,9 +10,9 @@ import torch
 from moge.model.v3 import MoGeModel
 
 
-DEFAULT_INPUT_DIR = Path("/workspaces/custom/realm_1/imgs_s")
+DEFAULT_INPUT_DIR = Path("/workspaces/custom/realm_1_100m_w_tandem/imgs")
+DEFAULT_INTRINSICS = Path("/workspaces/custom/realm_1_100m_w_tandem/intrinsics.txt")
 DEFAULT_CHECKPOINT = Path("/workspaces/pretrained/moge-3-vitg.pt")
-DEFAULT_INTRINSICS = Path("/workspaces/custom/realm_1/intrinsics.txt")
 PATCH_SIZE = 14
 
 
@@ -35,6 +35,10 @@ def scale_intrinsics(
   focal_x, focal_y, center_x, center_y, image_width, image_height = intrinsics
   scale_x = resized_width / image_width
   scale_y = resized_height / image_height
+  print(
+    f"Rescaling instrinsics with scale_x={scale_x:.6f}, scale_y={scale_y:.6f}. "
+    f"Old image size: {image_width}x{image_height}, New image size: {resized_width}x{resized_height}"
+  )
   return (
     focal_x * scale_x,
     focal_y * scale_y,

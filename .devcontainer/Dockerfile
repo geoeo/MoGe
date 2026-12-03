@@ -1,4 +1,6 @@
-FROM nvidia/cuda:12.6.3-cudnn-devel-ubuntu22.04
+# Devcontainer target: Ubuntu 24.04, CUDA 13.4, PyTorch 2.15 -- kept in step
+# with the WAFT and depthsplat devcontainers.
+FROM nvidia/cuda:13.4.3-cudnn-devel-ubuntu24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 
@@ -13,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 	ca-certificates \
 	bzip2 \
 	libgl1 \
-	libglib2.0-0 \
+	libglib2.0-0t64 \
 	libsm6 \
 	libxext6 \
 	libxrender1 \
@@ -30,21 +32,19 @@ RUN curl -fsSL https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_6
 	&& conda install -y -n base pip \
 	&& conda clean -afy
 
-RUN conda create -y -n moge3 python=3.10 \
+# Python 3.12: torch 2.15.0+cu134 ships no cp310 wheel (cp311 is the oldest).
+RUN conda create -y -n moge3 python=3.12 \
 	&& conda clean -afy
 
-# torch/torchvision/xformers come from the cu126 index, never PyPI. Only the
-# cu126 wheels are built with _GLIBCXX_USE_CXX11_ABI=1 (manylinux_2_28); the
-# PyPI wheels and the cu124 wheels are pre-cxx11, and an AOTInductor .so is
-# ABI-locked to the torch that built it. See .github/agents/pytorch-cxx11-abi.md.
-#
-# --index-url, not --extra-index-url: PyPI publishes an identically named
-# xformers-0.0.29.post3-cp310-cp310-manylinux_2_28_x86_64.whl built with the
-# opposite ABI, and pip would be free to pick it.
+# torch/torchvision/xformers come from the cu134 index, never PyPI. PyPI's
+# torch==2.15.0 is the CUDA 13.2 build under the same version string, so
+# --index-url, not --extra-index-url, or pip would be free to pick it.
+# The cu134 index has exactly one pair: torch 2.15.0 and torchvision 0.29.2.
+# xformers 0.0.36 is a pure-Python wheel on that index (same pin as WAFT).
 RUN conda run -n moge3 pip install --no-cache-dir --upgrade pip \
 	&& conda run -n moge3 pip install --no-cache-dir \
-		torch==2.6.0 torchvision==0.21.0 xformers==0.0.29.post3 \
-		--index-url https://download.pytorch.org/whl/cu126
+		torch==2.15.0 torchvision==0.29.2 xformers==0.0.36 \
+		--index-url https://download.pytorch.org/whl/cu134
 
 COPY host_groups /
 
