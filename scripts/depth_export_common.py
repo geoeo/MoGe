@@ -27,9 +27,11 @@ if os.environ.get("MOGE_EXPORT_KEEP_XFORMERS") is None:
     os.environ["XFORMERS_DISABLED"] = "1"
 
 import argparse
+import gc
 import json
 import math
 import shutil
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -226,6 +228,48 @@ def build_model(args, core: MoGeModel | None = None) -> DepthExport:
     return DepthExport(core, num_tokens, args.refine_steps, half=half).to(args.device).eval()
 
 
+def release_gpu_memory(model: torch.nn.Module | None = None) -> None:
+    """Take an eager model off the GPU before a package is loaded.
+
+    A compiled package holds its own copy of the weights on the GPU (the runtime
+    allocates them with cudaMalloc, outside torch's allocator), so an eager model and a
+    package of it need the weights twice while both are alive: 2 x 4.6 GiB for ViT-G,
+    which a 12 GiB card does not have. The scripts therefore never keep the two at once.
+
+    The model is moved to the CPU, not just dropped: after a compile, Inductor keeps a
+    graph module alive that shares the model's parameters, so deleting every reference
+    the caller has frees nothing (torch 2.15). `Module.to` swaps the parameters' storage
+    in place, whoever else holds them. The caller should not use the model afterwards.
+    """
+    if model is not None:
+        model.to("cpu")
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+
+
+def process_gpu_memory_mib() -> int | None:
+    """GPU memory nvidia-smi attributes to this process, in MiB; None if it cannot say
+    (no nvidia-smi, or a container whose process ids are not the host's).
+
+    This is the figure that decides whether a package fits a card. torch's own counters
+    miss two parts of it: the package's weights (see release_gpu_memory()) and the CUDA
+    context with the cuDNN and cuBLAS handles.
+    """
+    try:
+        listing = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in listing.splitlines():
+        pid, _, used = line.partition(",")
+        if pid.strip() == str(os.getpid()) and used.strip().isdigit():
+            return int(used)
+    return None
+
+
 def as_outputs(result) -> tuple[torch.Tensor, torch.Tensor]:
     """(depth, mask) out of whatever a model, exported module or package returns."""
     if isinstance(result, torch.Tensor) or len(result) != 2:
@@ -414,8 +458,8 @@ def default_build_dir(args, precision: str, width: int, height: int) -> Path:
             / f"{precision}_{width}x{height}_r{args.refine_steps}")
 
 
-def write_manifest(build_dir: Path, package_name: str, args, model: DepthExport, inputs,
-                   check: dict) -> None:
+def write_manifest(build_dir: Path, package_name: str, args, num_tokens: int,
+                   token_grid: tuple[int, int], inputs, check: dict) -> None:
     """Record how a build was compiled, next to the .pt2 package.
 
     None of this can be read back out of the package, and every item decides what a
@@ -425,8 +469,7 @@ def write_manifest(build_dir: Path, package_name: str, args, model: DepthExport,
     package was exported under --precision fp16. `check` is the build's own comparison
     against eager, kept for the record.
     """
-    height, width = inputs[0].shape[-2:]
-    rows, cols = model.token_grid(height, width)
+    rows, cols = token_grid
     (build_dir / "build_info.json").write_text(json.dumps({
         "package": package_name,
         "torch": torch.__version__,
@@ -438,7 +481,7 @@ def write_manifest(build_dir: Path, package_name: str, args, model: DepthExport,
         "fov_x": "degrees, shape [batch]",
         "outputs": ["depth", "mask"],
         "compute_dtype": compute_dtype(getattr(args, "precision", None)),
-        "model": model_info(args, num_tokens=model.num_tokens),
+        "model": model_info(args, num_tokens=num_tokens),
         "token_grid_hw": [rows, cols],
         "refiner_point_map_hw": [rows * 16, cols * 16],
         "check": check,

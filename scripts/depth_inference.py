@@ -10,8 +10,8 @@ import torch
 from moge.model.v3 import MoGeModel
 
 
-DEFAULT_INPUT_DIR = Path("/workspaces/custom/realm_1_100m_w_tandem/imgs")
-DEFAULT_INTRINSICS = Path("/workspaces/custom/realm_1_100m_w_tandem/intrinsics.txt")
+DEFAULT_INPUT_DIR = Path("/workspaces/custom/realm_2_100m_w_tandem/imgs")
+DEFAULT_INTRINSICS = Path("/workspaces/custom/realm_2_100m_w_tandem/intrinsics.txt")
 DEFAULT_CHECKPOINT = Path("/workspaces/pretrained/moge-3-vitg.pt")
 PATCH_SIZE = 14
 

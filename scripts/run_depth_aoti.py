@@ -26,7 +26,8 @@ package was compiled from (moge/export/depth_pipeline.py), with --checkpoint,
 and build_info.json is checked for it. The reported diff is therefore
 package-vs-inductor, which is what you want when checking that a build is sound. It is
 *not* the gap against the depth `MoGeModel.infer` produces; scripts/check_depth_export.py
-measures that.
+measures that. The eager model runs over all images first and is taken off the GPU
+before the package is loaded, so the two never hold the weights at the same time.
 
 Step 2 of 2. This is the Python stand-in for the C++ loader: it drives the same .pt2
 through torch._inductor.aoti_load_package(), the counterpart of C++'s
@@ -102,12 +103,10 @@ def main() -> int:
     manifest = common.check_manifest(args.package)
     common.check_precision(manifest, precision)
 
-    print(f"loading {args.package} ...")
-    # No device argument: the package is compiled for one device and carries it.
-    # --device still decides where the input tensors are placed, and must agree.
-    runner = torch._inductor.aoti_load_package(str(args.package))
-
-    model = None
+    # The eager pass comes first and is finished before the package is loaded: each of
+    # the two holds the weights on the GPU, and together they do not fit a 12 GiB card
+    # for ViT-G (common.release_gpu_memory()). The references wait on the CPU.
+    references: dict[str, tuple[torch.Tensor, torch.Tensor, float | None]] = {}
     if args.compare_eager:
         print("building eager model for comparison ...")
         model = common.build_model(args)
@@ -116,6 +115,21 @@ def main() -> int:
                                    "for the eager comparison",
                                    manifest.get("model"),
                                    common.model_info(args, num_tokens=model.num_tokens))
+        depth = mask = None
+        for name, inputs in common.iter_frames(args):
+            common.check_input_shape(manifest, inputs, name)
+            with torch.no_grad():
+                depth, mask = model(*inputs)
+            eager_ms = time_calls(model, inputs, args.bench_iters) if args.benchmark else None
+            references[name] = (depth.cpu(), mask.cpu(), eager_ms)
+        common.release_gpu_memory(model)
+        del model, depth, mask
+        print(f"  eager reference for {len(references)} image(s); eager model released")
+
+    print(f"loading {args.package} ...")
+    # No device argument: the package is compiled for one device and carries it.
+    # --device still decides where the input tensors are placed, and must agree.
+    runner = torch._inductor.aoti_load_package(str(args.package))
 
     if args.output_dir:
         if args.clean:
@@ -137,9 +151,9 @@ def main() -> int:
         else:
             print(f"  depth {tuple(depth.shape)} on {depth.device}: no valid pixel")
 
-        if model is not None:
-            with torch.no_grad():
-                reference = model(*inputs)
+        reference = None
+        if name in references:
+            reference = tuple(tensor.to(depth.device) for tensor in references[name][:2])
             sums = common.diff_sums((depth, mask), reference)
             total = common.merge_sums(total, sums)
             print(f"  vs eager: {common.format_diff(sums)}")
@@ -148,8 +162,8 @@ def main() -> int:
             per_call = time_calls(runner, inputs, args.bench_iters)
             line = (f"  {per_call:.1f} ms/call over {args.bench_iters} iters "
                     f"({1000 / per_call:.2f} calls/s)")
-            if model is not None:
-                line += f"; eager {time_calls(model, inputs, args.bench_iters):.1f} ms/call"
+            if reference is not None:
+                line += f"; eager {references[name][2]:.1f} ms/call"
             print(line)
 
         if args.output_dir:
@@ -157,13 +171,25 @@ def main() -> int:
             np.save(args.output_dir / f"depth_{name}.npy", depth_np)
             np.save(args.output_dir / f"mask_{name}.npy", mask_np)
             cv2.imwrite(str(args.output_dir / f"depth_{name}.png"), colorize(depth_np, mask_np))
-            if model is not None:
+            if reference is not None:
                 np.save(args.output_dir / f"depth_{name}_eager.npy", reference[0][0].cpu().numpy())
             print(f"  wrote depth_{name}.npy/.png and mask_{name}.npy to {args.output_dir}")
 
     if count == 0:
         raise SystemExit("the image selection is empty")
     print(f"\nran {count} image(s)")
+    if str(args.device).startswith("cuda"):
+        # torch's counters see the package's intermediates only. Its weights are
+        # allocated by the AOTInductor runtime itself, and the CUDA context comes on
+        # top; nvidia-smi's figure for the process has all three, and since torch does
+        # not hand cached memory back, its value now is the peak.
+        line = (f"GPU memory of the package: intermediates peak at "
+                f"{torch.cuda.max_memory_allocated() / 2**30:.2f} GiB "
+                f"({torch.cuda.max_memory_reserved() / 2**30:.2f} GiB reserved by torch)")
+        process_mib = common.process_gpu_memory_mib()
+        if process_mib is not None:
+            line += f"; {process_mib / 1024:.2f} GiB for the whole process with weights and CUDA context"
+        print(line)
     if total is not None:
         print(f"package vs eager over all images: {common.format_diff(total)}")
         if precision in ("tf32", "default"):

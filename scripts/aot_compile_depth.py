@@ -134,6 +134,13 @@ def main() -> int:
     print(f"  compiled in {time.time() - started:.0f}s "
           f"({package.stat().st_size / 2**20:.0f} MiB)")
 
+    # The eager model has done its part: the reference is computed and the graph is
+    # compiled. Release it before the package is loaded, so that the weights are on the
+    # GPU once and not twice (common.release_gpu_memory()).
+    num_tokens = model.num_tokens
+    common.release_gpu_memory(model)
+    del model, exported
+
     check = {"precision": precision, "ran": False}
     if not args.skip_check:
         runner = torch._inductor.aoti_load_package(str(package))
@@ -159,7 +166,7 @@ def main() -> int:
                   "scripts/check_export_refiner.py compares the compiled refiner on "
                   "identical inputs and is the sharper test)")
 
-    common.write_manifest(build_dir, output.name, args, model, inputs, check)
+    common.write_manifest(build_dir, output.name, args, num_tokens, (rows, cols), inputs, check)
     audit(package)
 
     print(f"\nbuild directory: {build_dir}")
